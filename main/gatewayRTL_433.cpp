@@ -39,6 +39,7 @@
 #  endif
 
 #  include <vector>
+#include "rtl433_aliases.h"
 
 static char messageBuffer[JSON_MSG_BUFFER];
 rtl_433_ESP rtl_433;
@@ -307,15 +308,31 @@ void rtl_433_Callback(char* message) {
   String type = RFrtl_433_ESPdata["type"];
   String uniqueid;
 
+  // An alias stands for the device's whole identity, i.e. the (channel, id)
+  // pair: the sensor regenerates its id at every power-up and may come back on
+  // another channel after a battery swap. Both feed the topic, the HA device
+  // identifier and every entity unique_id built below, so look the pair up once
+  // per packet and use the name in place of both when it is configured.
+  const int devChannel = RFrtl_433_ESPdata.containsKey("channel") ? RFrtl_433_ESPdata["channel"].as<int>() : -1;
+  const int devId = RFrtl_433_ESPdata.containsKey("id") ? RFrtl_433_ESPdata["id"].as<int>() : -1;
+  const int devRssi = RFrtl_433_ESPdata.containsKey("rssi") ? RFrtl_433_ESPdata["rssi"].as<int>() : 0;
+  rtl433TrackDevice(model.c_str(), devChannel, devId, devRssi);
+  char aliasName[RTL433_ALIAS_MAX_NAME] = {0};
+  const bool haveAlias = rtl433ResolveAlias(model.c_str(), devChannel, devId, aliasName, sizeof(aliasName));
+
   const char naming_keys[5][8] = {"type", "model", "subtype", "channel", "id"}; // from rtl_433_mqtt_hass.py
   size_t numRows = sizeof(naming_keys) / sizeof(naming_keys[0]);
   for (int i = 0; i < numRows; i++) {
+    if (haveAlias && strcmp(naming_keys[i], "channel") == 0)
+      continue; // the alias replaces the (channel, id) identity
     if (RFrtl_433_ESPdata.containsKey(naming_keys[i])) {
       String namingValue = RFrtl_433_ESPdata[naming_keys[i]].as<String>();
       if (strcmp(naming_keys[i], "model") == 0)
         namingValue = model;
       else if (strcmp(naming_keys[i], "type") == 0)
         namingValue = type;
+      else if (haveAlias && strcmp(naming_keys[i], "id") == 0)
+        namingValue = String(aliasName); // stable across battery swaps
       if (uniqueid == 0) {
         uniqueid = namingValue; // Start of the unique id with the first key
       } else {
@@ -347,6 +364,7 @@ void rtl_433_Callback(char* message) {
 
 void setupRTL_433() {
   rtl_433.setCallback(rtl_433_Callback, messageBuffer, JSON_MSG_BUFFER);
+  setupRtl433Aliases();
 #  ifdef ZmqttDiscovery
   semaphorecreateOrUpdateDeviceRTL_433 = xSemaphoreCreateBinary();
   xSemaphoreGive(semaphorecreateOrUpdateDeviceRTL_433);

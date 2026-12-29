@@ -3125,6 +3125,12 @@ void receivingDATA(const char* topicOri, const char* datacallback) {
     extern void XtoPilight(const char* topicOri, JsonObject& RFdata);
     XtoPilight(strTopicOri.c_str(), jsondata);
 #endif
+#ifdef ZgatewayRTL_433
+    // Alias management commands (alias_list / alias_unknown / alias_set /
+    // alias_del / alias_change). No-op for payloads that carry none of them.
+    extern void handleRtl433AliasCommand(const char*, JsonObject&);
+    handleRtl433AliasCommand(strTopicOri.c_str(), jsondata);
+#endif
 #if defined(ZgatewayRTL_433) || defined(ZgatewayPilight) || defined(ZgatewayRF) || defined(ZgatewayRF2) || defined(ZactuatorSomfy)
     XtoRFset(strTopicOri.c_str(), jsondata);
 #endif
