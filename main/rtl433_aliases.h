@@ -26,9 +26,10 @@
 // order, so it is the safe thing to lean on.
 #include "TheengsCommon.h"
 
-#define RTL433_ALIAS_NAMESPACE "rtl433alias"
-#define RTL433_ALIAS_MAX_NAME 32    // longest alias name accepted
+#define RTL433_ALIAS_NAMESPACE   "rtl433alias"
+#define RTL433_ALIAS_MAX_NAME    32 // longest alias name accepted
 #define RTL433_ALIAS_MAX_TRACKED 32 // unaliased devices remembered in RAM
+#define RTL433_ALIAS_MAX_IGNORE  32 // longest ignore prefix accepted
 
 // Load the alias table from NVS. Call once from setupRTL_433().
 extern void setupRtl433Aliases();
@@ -43,7 +44,14 @@ extern bool rtl433ResolveAlias(const char* model, int channel, int id, char* out
 // Remember a device heard on the air, for the "unknown devices" listing.
 extern void rtl433TrackDevice(const char* model, int channel, int id, int rssi);
 
+// True when the (sanitized) model starts with a configured ignore prefix
+// (case-insensitive). An ignored model is dropped at the source in
+// rtl_433_Callback(): no tracking, no alias lookup, no MQTT publication and
+// no HA discovery -- the data never reaches the broker at all.
+extern bool rtl433IsModelIgnored(const char* model);
+
 // MQTT command entry point. Understands alias_list, alias_unknown, alias_set,
-// alias_del and alias_change; ignores any payload that does not carry one of
-// those keys, so it is safe to call for every inbound message.
+// alias_del, alias_change, ignore_list, ignore_set and ignore_del; ignores any
+// payload that does not carry one of those keys, so it is safe to call for
+// every inbound message.
 extern void handleRtl433AliasCommand(const char* topicOri, JsonObject& jsondata);

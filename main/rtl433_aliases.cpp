@@ -12,6 +12,14 @@
 //   {"alias_change":{"model":"Nexus-TH","from":{"channel":1,"id":236},"to":{"channel":1,"id":299}}}
 //   {"alias_change":{"model":"Nexus-TH","from":{"channel":1,"id":236},"to":{"channel":2,"id":299},"name":"living_room"}}
 //
+// Ignore list: any packet whose (sanitized) model starts with a configured
+// prefix (case-insensitive) is dropped at the source -- not tracked, not
+// aliased, not published to MQTT, not discovered in HA:
+//
+//   {"ignore_list":1}
+//   {"ignore_set":{"prefix":"Skylink"}}
+//   {"ignore_del":{"prefix":"Skylink"}}
+//
 // A device is always the (channel, id) pair. The id alone is not an identity:
 // it is regenerated at power-up and is only meaningful next to its channel, and
 // a sensor may come back on a different channel after a battery swap. So
@@ -19,15 +27,25 @@
 //
 // Replies and state are published, retained, to <base>/<gateway>/aliases.
 
-#include "TheengsCommon.h"
 #include "rtl433_aliases.h"
+
+#include <strings.h> // strncasecmp
+
+#include "TheengsCommon.h"
 
 // {"Nexus-TH/1/236":"living_room", ...}
 static StaticJsonDocument<2048> aliasTable;
+// {"ignored":["Skylink", ...]} -- model prefixes whose packets are dropped
+static StaticJsonDocument<512> ignoreList;
 static bool aliasTableReady = false;
 
 // ArduinoJson 6 indexes, iterates and mutates objects, not documents.
 static JsonObject table() { return aliasTable.as<JsonObject>(); }
+
+// The ignore array lives under a member, not at the document root: the
+// root-type checks below (as<JsonObjectConst>().isNull()) are the proven way
+// to detect a document whose root is not what we expect.
+static JsonArray ignoreArr() { return ignoreList.as<JsonObject>()["ignored"].as<JsonArray>(); }
 
 struct TrackedDevice {
   char model[24];
@@ -71,6 +89,17 @@ static bool validAliasName(const char* s) {
   return strlen(s) < RTL433_ALIAS_MAX_NAME;
 }
 
+// An ignore prefix ends up inside a log message and an NVS string, so keep it
+// to printable ASCII of a sane length.
+static bool validIgnorePrefix(const char* s) {
+  if (s == nullptr || s[0] == '\0') return false;
+  for (size_t i = 0; s[i] != '\0'; i++) {
+    const unsigned char c = (unsigned char)s[i];
+    if (c < 0x20 || c >= 0x7f) return false;
+  }
+  return strlen(s) < RTL433_ALIAS_MAX_IGNORE;
+}
+
 void rtl433AliasKey(char* out, size_t outLen, const char* model, int channel, int id) {
   snprintf(out, outLen, "%s/%d/%d", (model != nullptr) ? model : "?", channel, id);
 }
@@ -98,9 +127,29 @@ void setupRtl433Aliases() {
                       err.c_str(), (int)rootBad, stored.substring(0, 48).c_str());
     deserializeJson(aliasTable, "{}");
   }
+
+  // Ignore list: same defensive load. The stored shape is
+  // {"ignored":["prefix",...]}; anything else (missing member, non-array
+  // member, unparsable, null root) resets to an empty list.
+  String igStored = "{\"ignored\":[]}";
+  if (preferences.begin(RTL433_ALIAS_NAMESPACE, true)) {
+    igStored = preferences.getString("ignore", "{\"ignored\":[]}");
+    preferences.end();
+  }
+  const DeserializationError igErr = deserializeJson(ignoreList, igStored.c_str());
+  const bool igBad = ignoreList.as<JsonObjectConst>().isNull() ||
+                     !ignoreList.as<JsonObject>().containsKey("ignored") ||
+                     !ignoreList.as<JsonObject>()["ignored"].is<JsonArray>();
+  if (igErr || igBad) {
+    THEENGS_LOG_ERROR(F("[alias] stored ignore list unusable (%s, raw='%s'), resetting empty" CR),
+                      igErr.c_str(), igStored.substring(0, 48).c_str());
+    deserializeJson(ignoreList, "{\"ignored\":[]}");
+  }
+
   aliasTableReady = true;
 
   THEENGS_LOG_NOTICE(F("[alias] loaded %d alias(es) from NVS" CR), (int)table().size());
+  THEENGS_LOG_NOTICE(F("[alias] loaded %d ignore prefix(es) from NVS" CR), (int)ignoreArr().size());
 }
 
 static void saveAliasTable() {
@@ -117,6 +166,22 @@ static void saveAliasTable() {
     if (buf.length() == 0 || buf == "null") buf = "{}";
   }
   preferences.putString("table", buf);
+  preferences.end();
+}
+
+static void saveIgnoreList() {
+  if (!preferences.begin(RTL433_ALIAS_NAMESPACE, false)) {
+    THEENGS_LOG_ERROR(F("[alias] cannot open NVS for write (ignore list)" CR));
+    return;
+  }
+  // Same rule as the alias table: never persist a shape we cannot reload.
+  String buf = "{\"ignored\":[]}";
+  if (!ignoreList.as<JsonObjectConst>().isNull()) {
+    buf = "";
+    serializeJson(ignoreList, buf);
+    if (buf.length() == 0 || buf == "null") buf = "{\"ignored\":[]}";
+  }
+  preferences.putString("ignore", buf);
   preferences.end();
 }
 
@@ -154,6 +219,19 @@ void rtl433TrackDevice(const char* model, int channel, int id, int rssi) {
   trackedCount++;
 }
 
+bool rtl433IsModelIgnored(const char* model) {
+  if (!aliasTableReady || model == nullptr) return false;
+  for (JsonVariant v : ignoreArr()) {
+    if (!v.is<const char*>()) continue;
+    const char* pfx = v.as<const char*>();
+    // Case-insensitive prefix match against the sanitized model (the same
+    // string that ends up in the MQTT topic, so prefixes are typed the way
+    // they appear on the wire).
+    if (pfx[0] != '\0' && strncasecmp(model, pfx, strlen(pfx)) == 0) return true;
+  }
+  return false;
+}
+
 static void publishUnknown(const char* modelFilter) {
   StaticJsonDocument<2048> doc;
   JsonArray arr = doc.createNestedArray("unknown");
@@ -171,6 +249,18 @@ static void publishUnknown(const char* modelFilter) {
   }
   doc["ok"] = true;
   doc["fw"] = OMG_VERSION; // feature marker: the answering build carries the alias patch
+  String out;
+  serializeJson(doc, out);
+  respond(out);
+}
+
+static void publishIgnore() {
+  StaticJsonDocument<512> doc;
+  doc["ok"] = true;
+  doc["fw"] = OMG_VERSION; // feature marker: the answering build carries the ignore patch
+  JsonArray arr = doc.createNestedArray("ignored");
+  for (JsonVariant v : ignoreArr())
+    if (v.is<const char*>()) arr.add(v.as<const char*>());
   String out;
   serializeJson(doc, out);
   respond(out);
@@ -251,6 +341,14 @@ void handleRtl433AliasCommand(const char* topicOri, JsonObject& jsondata) {
   if (aliasTable.as<JsonObjectConst>().isNull()) {
     THEENGS_LOG_ERROR(F("[alias] table root not an object at command time, resetting" CR));
     deserializeJson(aliasTable, "{}");
+  }
+  // Same defensive check for the ignore list: root must be an object carrying
+  // an "ignored" array; anything else resets to empty.
+  if (ignoreList.as<JsonObjectConst>().isNull() ||
+      !ignoreList.as<JsonObject>().containsKey("ignored") ||
+      !ignoreList.as<JsonObject>()["ignored"].is<JsonArray>()) {
+    THEENGS_LOG_ERROR(F("[alias] ignore list unusable at command time, resetting" CR));
+    deserializeJson(ignoreList, "{\"ignored\":[]}");
   }
 
   // ---- alias_list -------------------------------------------------------
@@ -355,6 +453,69 @@ void handleRtl433AliasCommand(const char* topicOri, JsonObject& jsondata) {
     saveAliasTable();
     THEENGS_LOG_NOTICE(F("[alias] moved %s -> %s (%s)" CR), oldKey, newKey, name);
     publishTable();
+    return;
+  }
+
+  // ---- ignore_list ------------------------------------------------------
+  if (jsondata.containsKey("ignore_list")) {
+    publishIgnore();
+    return;
+  }
+
+  // ---- ignore_set -------------------------------------------------------
+  // Adds a model prefix to the ignore list (idempotent: re-adding an existing
+  // prefix is a no-op, not an error).
+  if (jsondata.containsKey("ignore_set")) {
+    JsonObject a = jsondata["ignore_set"];
+    char prefix[RTL433_ALIAS_MAX_IGNORE];
+    if (!a.containsKey("prefix") || !a["prefix"].is<const char*>() ||
+        !validIgnorePrefix(a["prefix"].as<const char*>())) {
+      respondError("bad_prefix", "expected \"prefix\": 1..31 chars of printable ASCII");
+      return;
+    }
+    strlcpy(prefix, a["prefix"].as<const char*>(), sizeof(prefix));
+    JsonArray arr = ignoreArr();
+    bool already = false;
+    for (JsonVariant v : arr)
+      if (v.is<const char*>() && strcmp(prefix, v.as<const char*>()) == 0) already = true;
+    if (!already) {
+      arr.add(prefix);
+      saveIgnoreList();
+      THEENGS_LOG_NOTICE(F("[alias] ignoring models starting with '%s'" CR), prefix);
+    }
+    publishIgnore();
+    return;
+  }
+
+  // ---- ignore_del --------------------------------------------------------
+  // Removes an exact stored prefix (not a prefix-of-a-prefix).
+  if (jsondata.containsKey("ignore_del")) {
+    JsonObject a = jsondata["ignore_del"];
+    char prefix[RTL433_ALIAS_MAX_IGNORE];
+    if (!a.containsKey("prefix") || !a["prefix"].is<const char*>() ||
+        !validIgnorePrefix(a["prefix"].as<const char*>())) {
+      respondError("bad_prefix", "expected \"prefix\": 1..31 chars of printable ASCII");
+      return;
+    }
+    strlcpy(prefix, a["prefix"].as<const char*>(), sizeof(prefix));
+    JsonArray arr = ignoreArr();
+    int idx = -1;
+    bool found = false;
+    for (JsonVariant v : arr) {
+      idx++;
+      if (v.is<const char*>() && strcmp(prefix, v.as<const char*>()) == 0) {
+        found = true;
+        break;
+      }
+    }
+    if (!found) {
+      respondError("no_such_ignore", prefix);
+      return;
+    }
+    arr.remove(idx);
+    saveIgnoreList();
+    THEENGS_LOG_NOTICE(F("[alias] no longer ignoring '%s'" CR), prefix);
+    publishIgnore();
     return;
   }
 }

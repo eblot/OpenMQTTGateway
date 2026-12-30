@@ -305,6 +305,13 @@ void rtl_433_Callback(char* message) {
   String topic = subjectRTL_433toMQTT;
   String model = RFrtl_433_ESPdata["model"];
   model.replace("/", "_"); // Some rtl_devices have / in the model string
+
+  // Ignore list: a model whose name starts with a configured prefix (checked
+  // against the sanitized model, i.e. the string that would end up in the
+  // topic) is dropped at the source -- no tracking, no alias lookup, no MQTT
+  // publication, no HA discovery. The data never reaches the broker.
+  if (rtl433IsModelIgnored(model.c_str())) return;
+
   String type = RFrtl_433_ESPdata["type"];
   String uniqueid;
 
